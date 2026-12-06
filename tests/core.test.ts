@@ -112,3 +112,48 @@ describe('timeline & filename', () => {
     expect(baseFileName(s)).toBe('007_サビ案_雨夜_120bpm_Am_Chorus');
   });
 });
+
+import { PROGRESSION_TEMPLATES, GENRES, parseRoman, templateTonic } from '../src/lib/music/progressions';
+import { scaleFit } from '../src/lib/music/theory';
+
+describe('progression library', () => {
+  it('parses every template and has many per genre', () => {
+    expect(PROGRESSION_TEMPLATES.length).toBeGreaterThan(130);
+    for (const g of GENRES) expect(PROGRESSION_TEMPLATES.filter((t) => t.genre === g).length, g).toBeGreaterThanOrEqual(6);
+    for (const t of PROGRESSION_TEMPLATES) for (const c of t.chords) expect(typeof c[0]).toBe('number');
+  });
+  it('parses roman numerals', () => {
+    expect(parseRoman('IVmaj7')).toEqual([5, 'maj7']);
+    expect(parseRoman('bVI')).toEqual([8, '']);
+    expect(parseRoman('iiø7')).toEqual([2, 'm7b5']);
+    expect(parseRoman('V/7@2')).toEqual([7, '', 2, 11]);
+    expect(parseRoman('vi7')).toEqual([9, 'm7']);
+    expect(() => parseRoman('XYZ')).toThrow();
+  });
+  it('maps templates to relative key', () => {
+    const minorT = PROGRESSION_TEMPLATES.find((t) => t.scale === 'minor')!;
+    expect(templateTonic(minorT, 0, 'major')).toBe(9);
+  });
+});
+
+describe('scale fit & replacement', () => {
+  it('colors out-of-scale chords', () => {
+    expect(scaleFit([{ root: 5, quality: 'maj7', bass: null }], 0, 'major').fit).toBe('in');
+    expect(scaleFit([{ root: 4, quality: '7', bass: null }], 0, 'major').fit).toBe('out1');
+    expect(scaleFit([{ root: 8, quality: '', bass: null }], 0, 'major').fit).toBe('out2');
+    expect(scaleFit([{ root: 4, quality: '7', bass: null }], 9, 'minor').fit).toBe('in');
+  });
+  it('replacement candidates consider the next chord and exclude current', () => {
+    const cur = ch(9, 'm');
+    const list = suggest({ key: 0, scale: 'major', prev: ch(0, ''), prev2: null, next: ch(7, ''), current: cur }, 'stable');
+    expect(list.some((s) => s.name === 'Am')).toBe(false);
+    expect(list.slice(0, 3).map((s) => s.name)).toEqual(expect.arrayContaining(['F']));
+  });
+});
+
+describe('readable spelling', () => {
+  it('avoids Cb for non-diatonic bVII in Db, and in F# major', () => {
+    expect(spellNote(11, 1, 'major')).toBe('B');
+    expect(spellNote(11, 6, 'major')).toBe('B'); // F# メジャーの IV
+  });
+});

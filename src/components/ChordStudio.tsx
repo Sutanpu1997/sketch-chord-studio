@@ -6,7 +6,6 @@ import {
   KEY_NAMES_MAJOR,
   KEY_NAMES_MINOR,
   QUALITY_KEYS,
-  chordIsDiatonic,
   chordName,
   chordPitchClasses,
   diatonicSevenths,
@@ -15,12 +14,14 @@ import {
   mod12,
   parseChordSymbol,
   romanNumeral,
+  scaleFit,
   scaleIntervals,
   spellNote,
+  transposeChord,
   voiceProgression,
 } from '../lib/music/theory';
 import { CATEGORY_LABELS, suggest, type ChordSpec, type SuggestCategory, type Suggestion } from '../lib/music/suggest';
-import { PROGRESSION_TEMPLATES, type ProgressionTemplate } from '../lib/music/progressions';
+import { GENRES, PROGRESSION_TEMPLATES, templateTonic } from '../lib/music/progressions';
 import { beatsPerBar, buildTimeline } from '../lib/audio/timeline';
 import { player } from '../lib/audio/player';
 import { playSequence, previewChords, previewNote } from '../lib/audio/preview';
@@ -49,7 +50,8 @@ export function ChordStudio() {
   const [metro, setMetro] = useState(false);
   const [showTemplates, setShowTemplates] = useState(false);
   const [showSoundOpts, setShowSoundOpts] = useState(false);
-  const [history, setHistory] = useState<{ chords: ChordEvent[]; melody: MelodyNote[] }[]>([]);
+  const [history, setHistory] = useState<{ chords: ChordEvent[]; melody: MelodyNote[]; key: number }[]>([]);
+  const [follow, setFollow] = useState(true);
   const pb = usePlaybackState();
   const playing = pb.seqOwner === OWNER;
   const [pos, setPos] = useState<number | null>(null);
@@ -73,15 +75,30 @@ export function ChordStudio() {
   }, [playing, bpm]);
 
   // 編集の取り消し用
-  const commit = (patch: { chords?: ChordEvent[]; melody?: MelodyNote[] }) => {
-    setHistory((h) => [...h.slice(-40), { chords, melody }]);
+  const commit = (patch: { chords?: ChordEvent[]; melody?: MelodyNote[]; key?: number }) => {
+    setHistory((h) => [...h.slice(-40), { chords, melody, key }]);
     setWs(patch);
+  };
+
+  // キー変更（移調）：「コードも移調」がオンなら進行とメロディも一緒に動かす
+  const changeKey = (nk: number) => {
+    nk = mod12(nk);
+    if (nk === key) return;
+    if (follow && (chords.length || melody.length)) {
+      let d = mod12(nk - key);
+      if (d > 6) d -= 12;
+      commit({
+        key: nk,
+        chords: chords.map((c) => transposeChord(c, d)),
+        melody: melody.map((n) => (n.pitch == null ? n : { ...n, pitch: Math.min(108, Math.max(21, n.pitch + d)) })),
+      });
+    } else setWs({ key: nk });
   };
   const undo = () => {
     const last = history[history.length - 1];
     if (!last) return;
     setHistory((h) => h.slice(0, -1));
-    setWs({ chords: last.chords, melody: last.melody });
+    setWs({ chords: last.chords, melody: last.melody, key: last.key });
     setSel(null);
   };
 
@@ -135,9 +152,20 @@ export function ChordStudio() {
     setSel(insertAt + items.length - 1);
   };
 
-  const replaceSel = (spec: ChordSpec) => {
-    if (sel == null) return;
-    commit({ chords: chords.map((c, i) => (i === sel ? { ...c, root: spec.root, quality: spec.quality, bass: spec.bass } : c)) });
+  /** 選択中のコードを候補で置き換える（2コードの候補なら長さを分け合う） */
+  const replaceSel = (specs: ChordSpec[]) => {
+    if (sel == null || !chords[sel]) return;
+    const cur = chords[sel];
+    const each = cur.beats / specs.length;
+    const items: ChordEvent[] = specs.map((sp, k) => ({
+      id: k === 0 ? cur.id : uid(),
+      root: sp.root,
+      quality: sp.quality,
+      bass: sp.bass,
+      beats: each,
+      inversion: k === 0 ? cur.inversion : -1,
+    }));
+    commit({ chords: [...chords.slice(0, sel), ...items, ...chords.slice(sel + 1)] });
   };
 
   const preview = (specs: ChordSpec[]) =>
@@ -167,13 +195,17 @@ export function ChordStudio() {
           />
         </div>
         <div className="row wrap">
-          <select value={key} onChange={(e) => setWs({ key: Number(e.target.value) })} style={{ width: 84 }} aria-label="キー">
-            {(scale === 'major' ? KEY_NAMES_MAJOR : KEY_NAMES_MINOR).map((n, i) => (
-              <option key={i} value={i}>
-                {n}
-              </option>
-            ))}
-          </select>
+          <div className="stepper" aria-label="キー">
+            <button onClick={() => changeKey(key - 1)} aria-label="半音下へ移調">−</button>
+            <select className="key-select" value={key} onChange={(e) => changeKey(Number(e.target.value))} aria-label="キー">
+              {(scale === 'major' ? KEY_NAMES_MAJOR : KEY_NAMES_MINOR).map((n, i) => (
+                <option key={i} value={i}>
+                  {n}
+                </option>
+              ))}
+            </select>
+            <button onClick={() => changeKey(key + 1)} aria-label="半音上へ移調">＋</button>
+          </div>
           <div className="seg">
             {(['major', 'minor'] as ScaleType[]).map((s) => (
               <button key={s} className={scale === s ? 'on' : ''} onClick={() => setWs({ scale: s })}>
@@ -181,6 +213,9 @@ export function ChordStudio() {
               </button>
             ))}
           </div>
+          <button className={'chip' + (follow ? ' on' : '')} onClick={() => setFollow(!follow)} title="キーを変えたときにコード進行とメロディも移調する">
+            コードも移調
+          </button>
           <div className="stepper">
             <button onClick={() => setWs({ bpm: Math.max(40, bpm - 1) })}>−</button>
             <span onClick={() => {
@@ -199,30 +234,6 @@ export function ChordStudio() {
               <option key={t}>{t}</option>
             ))}
           </select>
-        </div>
-      </div>
-
-      <div className="transport">
-        <div className="row">
-          <button className={'btn icon ' + (playing ? 'primary' : 'teal')} onClick={togglePlay} aria-label="再生">
-            {playing ? <IconStop /> : <IconPlay />}
-          </button>
-          <button className={'btn icon sm' + (loop ? ' primary' : '')} onClick={() => setLoop(!loop)} aria-label="ループ">
-            <IconLoop />
-          </button>
-          <button className={'btn icon sm' + (metro ? ' primary' : '')} onClick={() => setMetro(!metro)} aria-label="メトロノーム">
-            <IconMetronome />
-          </button>
-          <button className="btn sm" onClick={() => setShowSoundOpts(true)}>
-            {INSTRUMENT_LABELS[settings.instrument]}
-          </button>
-          <div className="spacer" />
-          <button className="btn icon sm" onClick={undo} disabled={!history.length} aria-label="元に戻す">
-            <IconUndo />
-          </button>
-          <button className="btn sm primary" onClick={() => doSave(false)}>
-            {ws.sketchId ? (ws.dirty ? '保存*' : '保存済') : '保存'}
-          </button>
         </div>
       </div>
 
@@ -248,6 +259,28 @@ export function ChordStudio() {
         </button>
       </div>
 
+      <div className="transport">
+        <div className="row">
+          <button className={'btn icon ' + (playing ? 'primary' : 'teal')} onClick={togglePlay} aria-label="再生">
+            {playing ? <IconStop /> : <IconPlay />}
+          </button>
+          <button className={'btn icon sm' + (loop ? ' primary' : '')} onClick={() => setLoop(!loop)} aria-label="ループ">
+            <IconLoop />
+          </button>
+          <button className={'btn icon sm' + (metro ? ' primary' : '')} onClick={() => setMetro(!metro)} aria-label="メトロノーム">
+            <IconMetronome />
+          </button>
+          <button className="btn sm" onClick={() => setShowSoundOpts(true)}>
+            {INSTRUMENT_LABELS[settings.instrument]}
+          </button>
+          <div className="spacer" />
+          <button className="btn icon sm" onClick={undo} disabled={!history.length} aria-label="元に戻す">
+            <IconUndo />
+          </button>
+          <button className="btn sm primary" onClick={() => doSave(false)}>
+            {ws.sketchId ? (ws.dirty ? '保存*' : '保存済') : '保存'}
+          </button>
+        </div>
       <div className="prog-bar">
         {chords.map((c, i) => (
           <button
@@ -256,9 +289,9 @@ export function ChordStudio() {
               'prog-chord' +
               (sel === i ? ' sel' : '') +
               (nowChord === i ? ' now' : '') +
-              (chordIsDiatonic(c, key, scale) ? '' : ' nondia')
+              ' fit-' + scaleFit([c], key, scale).fit
             }
-            style={{ minWidth: Math.max(74, c.beats * 18) }}
+            style={{ minWidth: Math.max(52, c.beats * 14) }}
             onClick={() => {
               if (sel === i) setSel(null);
               else {
@@ -275,16 +308,19 @@ export function ChordStudio() {
               }
             }}
           >
-            <span className="bt">{c.beats}拍</span>
             <span className="nm">{chordName(c, key, scale)}</span>
-            <span className="rn">{romanNumeral(c, key, scale)}</span>
+            <span className="rn">
+              {romanNumeral(c, key, scale)}
+              {c.beats !== bar ? ` · ${c.beats}拍` : ''}
+            </span>
           </button>
         ))}
         {chords.length === 0 && (
-          <div className="muted small" style={{ padding: '24px 4px' }}>
+          <div className="muted small" style={{ padding: '10px 4px' }}>
             下の候補やパッドからコードを追加
           </div>
         )}
+      </div>
       </div>
       {linked && (
         <div className="small muted" style={{ marginBottom: 8 }}>
@@ -341,13 +377,28 @@ export function ChordStudio() {
             scale={scale}
             prev={ctxPrev}
             prev2={ctxPrev2}
-            replaceAvailable={sel != null}
-            onPreview={preview}
+            selected={sel != null ? chords[sel] ?? null : null}
+            selPrev={sel != null ? chords[sel - 1] ?? null : null}
+            selPrev2={sel != null ? chords[sel - 2] ?? null : null}
+            selNext={sel != null ? chords[sel + 1] ?? null : null}
+            onPreview={(specs, mode) => {
+              if (mode === 'replace' && sel != null) {
+                // 前後のコードと一緒に鳴らして、流れの中で確認できるようにする
+                const seq: ChordSpec[] = [];
+                if (chords[sel - 1]) seq.push(chords[sel - 1]);
+                seq.push(...specs);
+                if (chords[sel + 1]) seq.push(chords[sel + 1]);
+                void previewChords(
+                  seq.map((c) => ({ ...c, inversion: -1 })),
+                  { instrument: settings.instrument, style: settings.playStyle, addBass: settings.addBassOnPlay, bpm, beatsEach: 1.5 },
+                );
+              } else preview(specs);
+            }}
             onAdd={(s) => {
               addChords(s.chords);
               preview(s.chords);
             }}
-            onReplace={(s) => replaceSel(s.chords[0])}
+            onReplace={(s) => replaceSel(s.chords)}
           />
           <DiatonicPads keyPc={key} scale={scale} onPlay={(c) => preview([c])} onAdd={(c) => addChords([c])} />
           <ChordInput keyPc={key} scale={scale} onAdd={(c) => { addChords([c]); preview([c]); }} />
@@ -378,24 +429,16 @@ export function ChordStudio() {
         <TemplatesSheet
           keyPc={key}
           scale={scale}
-          bar={bar}
           onClose={() => setShowTemplates(false)}
-          onPreview={(t) =>
+          onPreview={(items) =>
             void previewChords(
-              t.chords.map(([iv, q, , b]) => ({ root: mod12(key + iv), quality: q, bass: b == null ? null : mod12(key + b), inversion: -1 })),
+              items.map((it) => ({ ...it.spec, inversion: -1 })),
               { instrument: settings.instrument, style: settings.playStyle, addBass: settings.addBassOnPlay, bpm: Math.max(bpm, 110), beatsEach: 1.5 },
             )
           }
-          onApply={(t, replace) => {
-            const items: ChordEvent[] = t.chords.map(([iv, q, beats, b]) => ({
-              id: uid(),
-              root: mod12(key + iv),
-              quality: q,
-              bass: b == null ? null : mod12(key + b),
-              beats: beats ?? bar,
-              inversion: -1,
-            }));
-            commit({ chords: replace ? items : [...chords, ...items] });
+          onApply={(items, replace) => {
+            const evs: ChordEvent[] = items.map((it) => ({ id: uid(), ...it.spec, beats: it.beats ?? bar, inversion: -1 }));
+            commit({ chords: replace ? evs : [...chords, ...evs] });
             setSel(null);
             setShowTemplates(false);
           }}
@@ -514,42 +557,80 @@ function SelectedChordEditor(props: {
 }
 
 // ---------- コード提案 ----------
+const FIT_LABEL = { in: '', out1: 'スパイス', out2: '慎重に' } as const;
+
+function FitBadge({ specs, keyPc, scale }: { specs: ChordSpec[]; keyPc: number; scale: ScaleType }) {
+  const { fit, outside } = scaleFit(specs, keyPc, scale);
+  if (fit === 'in') return null;
+  return (
+    <span className={'fit-badge ' + fit}>
+      {FIT_LABEL[fit]}：{outside.map((pc) => spellNote(pc, keyPc, scale)).join(' ')}
+    </span>
+  );
+}
+
 function SuggestionPanel(props: {
   keyPc: number;
   scale: ScaleType;
   prev: ChordEvent | null;
   prev2: ChordEvent | null;
-  replaceAvailable: boolean;
-  onPreview(c: ChordSpec[]): void;
+  selected: ChordEvent | null;
+  selPrev: ChordEvent | null;
+  selPrev2: ChordEvent | null;
+  selNext: ChordEvent | null;
+  onPreview(c: ChordSpec[], mode: 'next' | 'replace'): void;
   onAdd(s: Suggestion): void;
   onReplace(s: Suggestion): void;
 }) {
   const [cat, setCat] = useState<SuggestCategory>('recommend');
   const [mood, setMood] = useState<string | null>(null);
-  const [replace, setReplace] = useState(false);
+  const [modeRaw, setMode] = useState<'next' | 'replace'>('next');
+  const [hideOut2, setHideOut2] = useState(false);
   const [last, setLast] = useState<string | null>(null);
-  const list = useMemo(
-    () => suggest({ key: props.keyPc, scale: props.scale, prev: props.prev, prev2: props.prev2 }, cat, cat === 'recommend' ? 12 : 30),
-    [props.keyPc, props.scale, props.prev, props.prev2, cat],
-  );
+  const { keyPc, scale, selected } = props;
+  const mode = selected ? modeRaw : 'next';
+
+  const list = useMemo(() => {
+    const ctx =
+      mode === 'replace' && selected
+        ? { key: keyPc, scale, prev: props.selPrev, prev2: props.selPrev2, next: props.selNext, current: selected }
+        : { key: keyPc, scale, prev: props.prev, prev2: props.prev2 };
+    return suggest(ctx, cat, cat === 'recommend' ? 12 : 30);
+  }, [keyPc, scale, props.prev, props.prev2, props.selPrev, props.selPrev2, props.selNext, selected, cat, mode]);
   const moods = useMemo(() => [...new Set(list.map((s) => s.mood).filter(Boolean) as string[])], [list]);
-  const shown = (mood ? list.filter((s) => s.mood === mood) : list).slice(0, cat === 'recommend' ? 12 : 16);
+  const shown = list
+    .filter((s) => !mood || s.mood === mood)
+    .filter((s) => !hideOut2 || scaleFit(s.chords, keyPc, scale).fit !== 'out2')
+    .slice(0, cat === 'recommend' ? 12 : 16);
   const maxScore = Math.max(0.01, ...shown.map((s) => s.score));
-  const canReplace = replace && props.replaceAvailable;
+  const nm = (c: ChordEvent | null) => (c ? chordName(c, keyPc, scale) : '（なし）');
 
   return (
     <div className="card">
-      <div className="row" style={{ marginBottom: 8 }}>
-        <h2 style={{ margin: 0 }}>
-          {props.prev ? `${chordName(props.prev, props.keyPc, props.scale)} の次の候補` : '最初のコード候補'}
+      <div className="row wrap" style={{ marginBottom: 8, rowGap: 6 }}>
+        <h2 style={{ margin: 0, flex: 1, minWidth: 140 }}>
+          {mode === 'replace' && selected
+            ? `${nm(selected)} の入れ替え候補`
+            : props.prev
+              ? `${nm(props.prev)} の次の候補`
+              : '最初のコード候補'}
         </h2>
-        <div className="spacer" />
-        {props.replaceAvailable && (
-          <button className={'chip' + (replace ? ' on' : '')} onClick={() => setReplace(!replace)}>
-            置き換え
-          </button>
+        {selected && (
+          <div className="seg">
+            <button className={mode === 'next' ? 'on' : ''} onClick={() => setMode('next')}>
+              次の候補
+            </button>
+            <button className={mode === 'replace' ? 'on' : ''} onClick={() => setMode('replace')}>
+              入れ替え候補
+            </button>
+          </div>
         )}
       </div>
+      {mode === 'replace' && selected && (
+        <div className="small muted" style={{ marginBottom: 8 }}>
+          前後の流れ：{nm(props.selPrev)} → <b style={{ color: 'var(--accent)' }}>？</b> → {nm(props.selNext)}（タップで前後と一緒に試聴）
+        </div>
+      )}
       <div className="chips" style={{ marginBottom: 8 }}>
         {(Object.keys(CATEGORY_LABELS) as SuggestCategory[]).map((c) => (
           <button key={c} className={'chip' + (cat === c ? ' on' : '')} onClick={() => { setCat(c); setMood(null); }}>
@@ -568,36 +649,50 @@ function SuggestionPanel(props: {
         </div>
       )}
       <div className="sugg-grid">
-        {shown.map((s) => (
-          <div
-            key={s.id}
-            className={'sugg' + (last === s.id ? ' playing' : '')}
-            role="button"
-            onClick={() => {
-              setLast(s.id);
-              props.onPreview(s.chords);
-            }}
-          >
-            <span className="nm" style={{ paddingRight: 36 }}>{s.name}</span>
-            <span className="rn">{s.roman}</span>
-            <span className="why">{s.reason}</span>
-            <div className="score" style={{ width: `${Math.round((s.score / maxScore) * 100)}%` }} />
-            <button
-              className="add"
-              aria-label={canReplace ? '置き換え' : '追加'}
-              onClick={(e) => {
-                e.stopPropagation();
-                if (canReplace && s.chords.length === 1) props.onReplace(s);
-                else props.onAdd(s);
+        {shown.map((s) => {
+          const fit = scaleFit(s.chords, keyPc, scale).fit;
+          return (
+            <div
+              key={s.id}
+              className={'sugg fit-' + fit + (last === s.id ? ' playing' : '')}
+              role="button"
+              onClick={() => {
+                setLast(s.id);
+                props.onPreview(s.chords, mode);
               }}
             >
-              {canReplace && s.chords.length === 1 ? '⇄' : '+'}
-            </button>
-          </div>
-        ))}
+              <span className="nm" style={{ paddingRight: 36 }}>{s.name}</span>
+              <span className="rn">{s.roman}</span>
+              <FitBadge specs={s.chords} keyPc={keyPc} scale={scale} />
+              <span className="why">{s.reason}</span>
+              <div className="score" style={{ width: `${Math.round((s.score / maxScore) * 100)}%` }} />
+              <button
+                className="add"
+                aria-label={mode === 'replace' ? '入れ替え' : '追加'}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (mode === 'replace') props.onReplace(s);
+                  else props.onAdd(s);
+                }}
+              >
+                {mode === 'replace' ? '⇄' : '+'}
+              </button>
+            </div>
+          );
+        })}
       </div>
-      <p className="small muted" style={{ margin: '8px 0 0' }}>
-        カードをタップで試聴、＋で{props.replaceAvailable ? '選択中のコードの後ろ' : '末尾'}に追加
+      <div className="fit-legend">
+        <span><i className="dot in" />スケール内</span>
+        <span><i className="dot out1" />1音外れ（スパイス）</span>
+        <span><i className="dot out2" />2音以上外れ（慎重に）</span>
+        <button className={'chip' + (hideOut2 ? ' on' : '')} onClick={() => setHideOut2(!hideOut2)} style={{ minHeight: 28, padding: '2px 10px' }}>
+          「慎重に」を隠す
+        </button>
+      </div>
+      <p className="small muted" style={{ margin: '6px 0 0' }}>
+        {mode === 'replace'
+          ? 'カードをタップで前後と一緒に試聴、⇄で選択中のコードと入れ替え'
+          : `カードをタップで試聴、＋で${selected ? '選択中のコードの後ろ' : '末尾'}に追加`}
       </p>
     </div>
   );
@@ -625,7 +720,7 @@ function DiatonicPads(props: { keyPc: number; scale: ScaleType; onPlay(c: ChordS
         {all.map((c, i) => (
           <button
             key={i}
-            className="pad"
+            className={'pad fit-' + scaleFit([c], props.keyPc, props.scale).fit}
             onPointerDown={(e) => {
               e.preventDefault();
               props.onPlay(c);
@@ -672,40 +767,89 @@ function ChordInput(props: { keyPc: number; scale: ScaleType; onAdd(c: ChordSpec
 }
 
 // ---------- 定番進行 ----------
+type TemplateItem = { spec: ChordSpec; beats?: number };
+
 function TemplatesSheet(props: {
   keyPc: number;
   scale: ScaleType;
-  bar: number;
   onClose(): void;
-  onPreview(t: ProgressionTemplate): void;
-  onApply(t: ProgressionTemplate, replace: boolean): void;
+  onPreview(items: TemplateItem[]): void;
+  onApply(items: TemplateItem[], replace: boolean): void;
 }) {
-  const list = [...PROGRESSION_TEMPLATES].sort((a, b) => (a.scale === props.scale ? 0 : 1) - (b.scale === props.scale ? 0 : 1));
+  const [genre, setGenre] = useState<string>(() => localStorage.getItem('tplGenre') ?? GENRES[0]);
+  const [onlyScale, setOnlyScale] = useState(false);
+  const pick = (g: string) => {
+    setGenre(g);
+    localStorage.setItem('tplGenre', g);
+  };
+  const list = PROGRESSION_TEMPLATES.filter((t) => t.genre === genre && (!onlyScale || t.scale === props.scale));
+  const resolve = (t: (typeof PROGRESSION_TEMPLATES)[number]): TemplateItem[] => {
+    const tonic = templateTonic(t, props.keyPc, props.scale);
+    return t.chords.map(([iv, q, beats, b]) => ({
+      spec: { root: mod12(tonic + iv), quality: q, bass: b == null ? null : mod12(tonic + b) },
+      beats,
+    }));
+  };
+  const relName = (t: (typeof PROGRESSION_TEMPLATES)[number]) => {
+    const tonic = templateTonic(t, props.keyPc, props.scale);
+    return (t.scale === 'major' ? KEY_NAMES_MAJOR : KEY_NAMES_MINOR)[tonic] + (t.scale === 'minor' ? 'm' : '');
+  };
+
   return (
     <Sheet title="定番進行から追加" onClose={props.onClose} full>
+      <div className="row" style={{ marginBottom: 8 }}>
+        <select value={genre} onChange={(e) => pick(e.target.value)} aria-label="ジャンル" style={{ flex: 1 }}>
+          {GENRES.map((g) => (
+            <option key={g} value={g}>
+              {g}（{PROGRESSION_TEMPLATES.filter((t) => t.genre === g).length}）
+            </option>
+          ))}
+        </select>
+        <button className={'chip' + (onlyScale ? ' on' : '')} onClick={() => setOnlyScale(!onlyScale)}>
+          {props.scale === 'major' ? 'メジャーのみ' : 'マイナーのみ'}
+        </button>
+      </div>
+      <div className="chips" style={{ marginBottom: 10 }}>
+        {GENRES.map((g) => (
+          <button key={g} className={'chip' + (genre === g ? ' on' : '')} onClick={() => pick(g)}>
+            {g}
+          </button>
+        ))}
+      </div>
       <p className="small muted" style={{ marginTop: 0 }}>
         現在のキー（{spellNote(props.keyPc, props.keyPc, props.scale)} {props.scale === 'major' ? 'メジャー' : 'マイナー'}）に合わせて入ります。
+        スケールが違う進行は平行調で入ります。
       </p>
-      {list.map((t) => (
-        <div key={t.id} className="card" style={{ background: 'var(--card)' }}>
-          <div className="row">
-            <b>{t.name}</b>
-            {t.scale !== props.scale && <span className="badge">{t.scale === 'major' ? 'メジャー向け' : 'マイナー向け'}</span>}
+      {list.length === 0 && <div className="empty">この条件の進行はありません</div>}
+      {list.map((t) => {
+        const items = resolve(t);
+        return (
+          <div key={t.id} className="card" style={{ background: 'var(--card)' }}>
+            <div className="row wrap">
+              <b>{t.name}</b>
+              <span className="badge">{t.scale === 'major' ? 'メジャー' : 'マイナー'}</span>
+              {t.scale !== props.scale && <span className="badge teal">平行調 {relName(t)} で入力</span>}
+            </div>
+            <div className="tpl-chords">
+              {items.map((it, i) => (
+                <span key={i} className={'tpl-chord fit-' + scaleFit([it.spec], templateTonic(t, props.keyPc, props.scale), t.scale).fit}>
+                  {chordName(it.spec, props.keyPc, props.scale)}
+                  {it.beats != null && <small>{it.beats}</small>}
+                </span>
+              ))}
+            </div>
+            <div className="small muted" style={{ marginBottom: 8 }}>{t.description}</div>
+            <div className="row">
+              <button className="btn sm teal" onClick={() => props.onPreview(items)}>
+                <IconPlay /> 試聴
+              </button>
+              <div className="spacer" />
+              <button className="btn sm" onClick={() => props.onApply(items, true)}>置き換え</button>
+              <button className="btn sm primary" onClick={() => props.onApply(items, false)}>末尾に追加</button>
+            </div>
           </div>
-          <div className="small" style={{ color: 'var(--accent)', margin: '4px 0' }}>
-            {t.chords.map(([iv, q, , b]) => chordName({ root: mod12(props.keyPc + iv), quality: q, bass: b == null ? null : mod12(props.keyPc + b) }, props.keyPc, props.scale)).join(' → ')}
-          </div>
-          <div className="small muted" style={{ marginBottom: 8 }}>{t.description}</div>
-          <div className="row">
-            <button className="btn sm teal" onClick={() => props.onPreview(t)}>
-              <IconPlay /> 試聴
-            </button>
-            <div className="spacer" />
-            <button className="btn sm" onClick={() => props.onApply(t, true)}>置き換え</button>
-            <button className="btn sm primary" onClick={() => props.onApply(t, false)}>末尾に追加</button>
-          </div>
-        </div>
-      ))}
+        );
+      })}
     </Sheet>
   );
 }

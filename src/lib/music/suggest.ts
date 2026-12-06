@@ -77,6 +77,10 @@ export interface SuggestContext {
   prev: ChordEvent | null;
   /** その前のコード */
   prev2: ChordEvent | null;
+  /** 入れ替えモード：入れ替える位置の次のコード */
+  next?: ChordEvent | null;
+  /** 入れ替えモード：今のコード（候補から除外する） */
+  current?: ChordEvent | null;
 }
 
 /** あるコードから次のコードへのつながりやすさ 0〜1.2 程度 */
@@ -423,33 +427,58 @@ function dedupe(list: Suggestion[]) {
   return [...map.values()].sort((a, b) => b.score - a.score);
 }
 
-export function suggest(ctx: SuggestContext, category: SuggestCategory, limit = 12): Suggestion[] {
+function byCategory(ctx: SuggestContext, category: Exclude<SuggestCategory, 'recommend'>) {
   switch (category) {
     case 'stable':
-      return stable(ctx).slice(0, limit);
+      return stable(ctx);
     case 'tension':
-      return tension(ctx).slice(0, limit);
+      return tension(ctx);
     case 'borrowed':
-      return borrowed(ctx).slice(0, limit);
+      return borrowed(ctx);
     case 'substitute':
-      return substitute(ctx).slice(0, limit);
-    case 'recommend': {
-      const picks = [
-        ...stable(ctx).slice(0, 4),
-        ...tension(ctx).slice(0, 3),
-        ...substitute(ctx).slice(0, 3),
-        ...borrowed(ctx).slice(0, 2),
-      ];
-      // 同じコードの重複を除いてスコア順
-      const seen = new Set<string>();
-      const out: Suggestion[] = [];
-      for (const s of picks.sort((a, b) => b.score - a.score)) {
-        const k = s.name;
-        if (seen.has(k)) continue;
-        seen.add(k);
-        out.push(s);
-      }
-      return out.slice(0, limit);
-    }
+      return substitute(ctx);
   }
+}
+
+/** 入れ替えモード：後ろのコードへのつながりも加味して並べ直す */
+function fitBetween(ctx: SuggestContext, list: Suggestion[]): Suggestion[] {
+  const { next, current } = ctx;
+  const sameAsCurrent = (s: Suggestion) =>
+    !!current &&
+    s.chords.length === 1 &&
+    s.chords[0].root === current.root &&
+    s.chords[0].quality === current.quality &&
+    (s.chords[0].bass ?? null) === (current.bass ?? null);
+  return list
+    .filter((s) => !sameAsCurrent(s))
+    .map((s) => {
+      if (!next) return s;
+      const last = s.chords[s.chords.length - 1];
+      const lastEv: ChordEvent = { id: '', beats: 0, inversion: -1, ...last };
+      const into = flowScore({ key: ctx.key, scale: ctx.scale, prev: lastEv, prev2: null }, next);
+      const reason = into >= 0.8 ? `${s.reason}（次の ${chordName(next, ctx.key, ctx.scale)} へも自然）` : s.reason;
+      return { ...s, reason, score: s.score * 0.55 + into * 0.45 };
+    })
+    .sort((a, b) => b.score - a.score);
+}
+
+export function suggest(ctx: SuggestContext, category: SuggestCategory, limit = 12): Suggestion[] {
+  const replacing = ctx.current !== undefined;
+  const post = (l: Suggestion[]) => (replacing ? fitBetween(ctx, l) : l);
+  if (category !== 'recommend') return post(byCategory(ctx, category)).slice(0, limit);
+  const picks = [
+    ...post(stable(ctx)).slice(0, 4),
+    ...post(tension(ctx)).slice(0, 3),
+    ...post(substitute(ctx)).slice(0, 3),
+    ...post(borrowed(ctx)).slice(0, 2),
+  ];
+  // 同じコードの重複を除いてスコア順
+  const seen = new Set<string>();
+  const out: Suggestion[] = [];
+  for (const s of picks.sort((a, b) => b.score - a.score)) {
+    if (seen.has(s.name)) continue;
+    seen.add(s.name);
+    out.push(s);
+  }
+  return out.slice(0, limit);
 }

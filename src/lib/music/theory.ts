@@ -57,7 +57,10 @@ export function spellNote(pc: PitchClass, key: PitchClass | null = null, scale: 
   if (acc > 6) acc -= 12;
   if (acc < -6) acc += 12;
   if (Math.abs(acc) > 1) return pcDefaultName(pc);
-  return LETTERS[letterIdx] + accidentalStr(acc);
+  const name = LETTERS[letterIdx] + accidentalStr(acc);
+  // Cb / Fb / E# / B# は、スケール内の音でなければ読みやすい表記にする
+  if (['Cb', 'Fb', 'E#', 'B#'].includes(name) && !scaleIntervals(scale).includes(mod12(pc - key))) return pcDefaultName(pc);
+  return name;
 }
 
 function pcDefaultName(pc: number) {
@@ -310,4 +313,34 @@ export function isInScale(pc: PitchClass, key: PitchClass, scale: ScaleType) {
 
 export function chordIsDiatonic(c: Pick<ChordEvent, 'root' | 'quality'>, key: PitchClass, scale: ScaleType) {
   return chordPitchClasses(c).every((pc) => isInScale(pc, key, scale));
+}
+
+// ---- スケール外の音の判定（提案の色分け用） ----
+
+/** キーで「自然に使える」音。マイナーは和声的短音階の導音（7度）も許容 */
+function allowedPcs(key: PitchClass, scale: ScaleType) {
+  const set = new Set(scaleIntervals(scale).map((i) => mod12(key + i)));
+  if (scale === 'minor') set.add(mod12(key + 11));
+  return set;
+}
+
+/** コード（ベース含む）のうちスケールから外れる音の数 */
+export function outOfScaleNotes(c: Pick<ChordEvent, 'root' | 'quality' | 'bass'>, key: PitchClass, scale: ScaleType): PitchClass[] {
+  const ok = allowedPcs(key, scale);
+  const pcs = new Set(chordPitchClasses(c));
+  if (c.bass != null) pcs.add(mod12(c.bass));
+  return [...pcs].filter((pc) => !ok.has(pc));
+}
+
+export type ScaleFit = 'in' | 'out1' | 'out2';
+
+/** in = スケール内 / out1 = 1音外れ（アクセント） / out2 = 2音以上外れ（慎重に） */
+export function scaleFit(chords: Pick<ChordEvent, 'root' | 'quality' | 'bass'>[], key: PitchClass, scale: ScaleType): { fit: ScaleFit; outside: PitchClass[] } {
+  const outside = [...new Set(chords.flatMap((c) => outOfScaleNotes(c, key, scale)))];
+  return { fit: outside.length === 0 ? 'in' : outside.length === 1 ? 'out1' : 'out2', outside };
+}
+
+/** コード進行・メロディを半音単位で移調 */
+export function transposeChord<T extends Pick<ChordEvent, 'root' | 'bass'>>(c: T, semis: number): T {
+  return { ...c, root: mod12(c.root + semis), bass: c.bass == null ? null : mod12(c.bass + semis) };
 }
